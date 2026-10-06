@@ -144,8 +144,9 @@ async function readBounded(response: Response, url: string): Promise<string> {
 }
 
 /**
- * Prefer the standard data array. In a models map the key is the request alias and the nested ID is
- * only a fallback. Ignore metadata and unusable rows without discarding the remaining candidates.
+ * Prefer the standard data array, then read a top-level entry array the same way. In a models map the
+ * key is the request alias and the nested ID is only a fallback. Ignore metadata and unusable rows
+ * without discarding the remaining candidates.
  */
 function readListing(body: unknown): LlmDiscoveredModel[] {
   const listing = body as { data?: unknown; models?: unknown } | null
@@ -154,12 +155,14 @@ function readListing(body: unknown): LlmDiscoveredModel[] {
   if (Array.isArray(data)) {
     const rows = data as readonly unknown[]
     listed = rows.map(raw => ({ raw }))
+  } else if (Array.isArray(body)) {
+    listed = (body as readonly unknown[]).map(raw => ({ raw }))
   } else {
     const models = listing?.models
     if (models === null || typeof models !== 'object' || Array.isArray(models)) {
       throw new LlmError(
-        'the endpoint\'s model listing has neither a "data" array nor a "models" object; '
-        + 'enter this provider\'s models by hand',
+        'the endpoint\'s model listing has neither a "data" array, a top-level entry array,'
+        + ' nor a "models" object; enter this provider\'s models by hand',
         'DISCOVERY_FAILED',
       )
     }
