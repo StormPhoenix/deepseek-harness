@@ -566,6 +566,16 @@ async function main(): Promise<void> {
         })
         operationJournal.enqueue(JSON.stringify(record))
       },
+      onActivateWindow() {
+        const recovering = (): boolean => recovery.active
+        if (quitting || shuttingDown || recovering()
+          || (isMandatory() ? mandatoryUI === undefined
+            : !enteredWorkspace && (welcomeWindow === undefined || welcomeWindow.isDestroyed()))) {
+          throw new Error('desktop window activation is unavailable')
+        }
+        focusPrimaryWindow()
+        if (recovering()) throw new Error('desktop window activation failed')
+      },
     })
     return {
       start: async () => {
