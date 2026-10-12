@@ -59,6 +59,9 @@ type DesktopHostEvent = ReadyEvent | FatalEvent | PlatformSessionEvent | {
   readonly resource: { readonly path: string; readonly sha256: string; readonly size: number } | null
   readonly error?: string
 } | {
+  readonly type: 'activate-window'
+  readonly requestId: number
+} | {
   readonly type: 'update-tasks'
   readonly requestId: number
   readonly work: 'session' | 'background' | null
@@ -72,7 +75,10 @@ type DesktopHostEvent = ReadyEvent | FatalEvent | PlatformSessionEvent | {
 }
 
 /** Correlated answer to one shell control request. */
-type DesktopHostControlResponse = Extract<DesktopHostEvent, { readonly requestId: number }>
+type DesktopHostControlResponse = Exclude<
+  Extract<DesktopHostEvent, { readonly requestId: number }>,
+  { readonly type: 'activate-window' }
+>
 
 /** What quitting now would affect, as reported by the Host. */
 export interface DesktopQuitInspection {
@@ -129,6 +135,8 @@ function isDesktopHostEvent(message: unknown): message is DesktopHostEvent {
     }
     case 'fatal':
       return typeof candidate.message === 'string' && (candidate.diagnostic === undefined || typeof candidate.diagnostic === 'string')
+    case 'activate-window':
+      return typeof candidate.requestId === 'number' && Number.isSafeInteger(candidate.requestId) && candidate.requestId > 0
     case 'update-tasks':
       return Number.isSafeInteger(candidate.requestId) && (candidate.work === null || candidate.work === 'session' || candidate.work === 'background')
         && (candidate.error === undefined || typeof candidate.error === 'string')
@@ -211,6 +219,11 @@ export interface DesktopHostProcessOptions {
   readonly onPlatformSession?: (session: PlatformSession | null) => void
   /** Diagnostic sink; malformed records are ignored without failing the Host. */
   readonly onPluginOperation?: (record: PluginOperationRecord) => void
+  /**
+   * Restore/show/focus the selected shell window or initiate its recreation synchronously;
+   * throw when activation is unavailable. Success does not guarantee operating-system foreground focus.
+   */
+  readonly onActivateWindow?: () => void
   /** Feature exchanges attached before the spawned Host sends its first message. */
   readonly channels?: readonly DesktopHostChannel[]
 }
@@ -257,7 +270,13 @@ export class DesktopHostProcess {
   async start(): Promise<DesktopHostReady> {
     if (this.child !== undefined) return this.readyPromise
     const entry = join(this.runtimeDir, 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'index.js')
-    const { inspectPort, primaryRuntime, packageManager, frameReceiverPath, environment = process.env, channels = [] } = this.options
+    const {
+      inspectPort, primaryRuntime, packageManager, frameReceiverPath,
+      environment = process.env, channels = [], onActivateWindow,
+    } = this.options
+    const childEnvironment = desktopNodeEnvironment(this.node, undefined, environment)
+    delete childEnvironment.DSH_DESKTOP_WINDOW_ACTIVATION
+    if (process.platform === 'win32' && onActivateWindow !== undefined) childEnvironment.DSH_DESKTOP_WINDOW_ACTIVATION = '1'
     const child = spawn(this.node, [
       '--expose-internals',
       ...(inspectPort === undefined ? [] : [`--inspect=127.0.0.1:${String(inspectPort)}`]),
@@ -270,7 +289,7 @@ export class DesktopHostProcess {
       ...(frameReceiverPath === undefined ? [] : ['--frame-receiver-path', frameReceiverPath]),
     ], {
       cwd: this.projectDir,
-      env: desktopNodeEnvironment(this.node, undefined, environment),
+      env: childEnvironment,
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     })
     this.child = child
@@ -331,6 +350,7 @@ export class DesktopHostProcess {
         }
         this.fail(error)
       }
+      else if (message.type === 'activate-window') this.activateWindow(child, message.requestId)
       else {
         const request = this.controlRequests.get(message.requestId)
         if (message.error === undefined) request?.resolve(message)
@@ -382,6 +402,28 @@ export class DesktopHostProcess {
     const response = await this.control({ type: 'file-drag-resource', address }, 12_000, 'File drag authorization timed out', 'file drag', signal)
     if (response.type !== 'file-drag-resource') throw new Error('Host returned a different control response')
     return response.resource
+  }
+
+  private activateWindow(child: ChildProcess, requestId: number): void {
+    if (!child.connected) return
+    let error: string | undefined
+    try {
+      if (this.stopping || this.failureReported || this.options.onActivateWindow === undefined) {
+        throw new Error('desktop window activation is unavailable')
+      }
+      this.options.onActivateWindow()
+    } catch (activationError) {
+      error = activationError instanceof Error ? activationError.message : String(activationError)
+    }
+    try {
+      child.send({ type: 'window-activated', requestId, ...error === undefined ? {} : { error } }, (sendError) => {
+        // A disconnect can precede child.connected changing; child exit owns transport failure reporting.
+        if (sendError !== null) return
+      })
+    } catch (sendError) {
+      // The requester has a deadline; failed replies must not turn activation into a Host crash.
+      console.warn('desktop window activation reply failed', sendError)
+    }
   }
 
   private async control(
