@@ -8,6 +8,7 @@ import type { PlatformSession } from '@deepseek-ai/dsh-deepseek-account'
 import { desktopNodeEnvironment } from './node-environment.ts'
 import { parsePluginOperationRecord, type PluginOperationRecord, type PluginOperationRunId } from '@deepseek-ai/dsh-plugin-manager/diagnostic'
 import { invalidCredentialsDocument, parseCredentialsDocumentFailure } from '@deepseek-ai/dsh-credentials-local/document-recovery'
+import { DesktopWindowActivationError, type DesktopWindowActivationErrorCode } from './window-activation.ts'
 
 /** The parts of a spawned Host process a {@link DesktopHostChannel} uses; a `ChildProcess` satisfies it. */
 export interface DesktopHostChild {
@@ -220,10 +221,10 @@ export interface DesktopHostProcessOptions {
   /** Diagnostic sink; malformed records are ignored without failing the Host. */
   readonly onPluginOperation?: (record: PluginOperationRecord) => void
   /**
-   * Restore/show/focus the selected shell window or initiate its recreation synchronously;
-   * throw when activation is unavailable. Success does not guarantee operating-system foreground focus.
+   * Confirm activation of the selected shell window before replying; throw or reject on failure.
+   * The shell owns the confirmation deadline and cleanup.
    */
-  readonly onActivateWindow?: () => void
+  readonly onActivateWindow?: () => void | Promise<void>
   /** Feature exchanges attached before the spawned Host sends its first message. */
   readonly channels?: readonly DesktopHostChannel[]
 }
@@ -274,9 +275,12 @@ export class DesktopHostProcess {
       inspectPort, primaryRuntime, packageManager, frameReceiverPath,
       environment = process.env, channels = [], onActivateWindow,
     } = this.options
-    const childEnvironment = desktopNodeEnvironment(this.node, undefined, environment)
-    delete childEnvironment.DSH_DESKTOP_WINDOW_ACTIVATION
-    if (process.platform === 'win32' && onActivateWindow !== undefined) childEnvironment.DSH_DESKTOP_WINDOW_ACTIVATION = '1'
+    const childEnvironment = Object.fromEntries(Object.entries(desktopNodeEnvironment(this.node, undefined, environment))
+      .filter(([key]) => !['DSH_DESKTOP_WINDOW_ACTIVATION', 'DSH_DESKTOP_WINDOW_ACTIVATION_PID'].includes(key.toUpperCase())))
+    if (process.platform === 'win32' && onActivateWindow !== undefined) {
+      childEnvironment.DSH_DESKTOP_WINDOW_ACTIVATION = '1'
+      childEnvironment.DSH_DESKTOP_WINDOW_ACTIVATION_PID = String(process.pid)
+    }
     const child = spawn(this.node, [
       '--expose-internals',
       ...(inspectPort === undefined ? [] : [`--inspect=127.0.0.1:${String(inspectPort)}`]),
@@ -350,7 +354,7 @@ export class DesktopHostProcess {
         }
         this.fail(error)
       }
-      else if (message.type === 'activate-window') this.activateWindow(child, message.requestId)
+      else if (message.type === 'activate-window') void this.activateWindow(child, message.requestId)
       else {
         const request = this.controlRequests.get(message.requestId)
         if (message.error === undefined) request?.resolve(message)
@@ -404,19 +408,28 @@ export class DesktopHostProcess {
     return response.resource
   }
 
-  private activateWindow(child: ChildProcess, requestId: number): void {
+  private async activateWindow(child: ChildProcess, requestId: number): Promise<void> {
     if (!child.connected) return
     let error: string | undefined
+    let errorCode: DesktopWindowActivationErrorCode | undefined
+    const unavailable = (): boolean => this.stopping || this.failureReported
+    const connected = (): boolean => child.connected
     try {
       if (this.stopping || this.failureReported || this.options.onActivateWindow === undefined) {
-        throw new Error('desktop window activation is unavailable')
+        throw new DesktopWindowActivationError('unavailable', 'desktop window activation is unavailable')
       }
-      this.options.onActivateWindow()
+      await this.options.onActivateWindow()
+      if (unavailable()) {
+        throw new DesktopWindowActivationError('unavailable', 'desktop window activation is unavailable')
+      }
     } catch (activationError) {
       error = activationError instanceof Error ? activationError.message : String(activationError)
+      errorCode = activationError instanceof DesktopWindowActivationError ? activationError.code : undefined
     }
+    if (!connected()) return
     try {
-      child.send({ type: 'window-activated', requestId, ...error === undefined ? {} : { error } }, (sendError) => {
+      child.send({ type: 'window-activated', requestId, ...error === undefined ? {} : { error },
+        ...errorCode === undefined ? {} : { errorCode } }, (sendError) => {
         // A disconnect can precede child.connected changing; child exit owns transport failure reporting.
         if (sendError !== null) return
       })
